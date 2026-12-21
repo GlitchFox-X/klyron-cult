@@ -1,0 +1,24 @@
+-- Safe upgrades for projects that already applied the first migration.
+alter table public.orders add column if not exists checkout_key text unique;
+alter table public.orders add column if not exists inventory_reserved boolean not null default true;
+alter type public.fulfilment_state add value if not exists 'manual_required';
+create table if not exists public.store_settings(setting_key text primary key,setting_value text not null,updated_at timestamptz not null default now());
+alter table public.store_settings enable row level security;
+drop policy if exists "admins manage store settings" on public.store_settings;
+create policy "admins manage store settings" on public.store_settings for all using(public.is_admin()) with check(public.is_admin());
+insert into public.store_settings(setting_key,setting_value) values('active_pod_provider','manual') on conflict(setting_key) do nothing;
+create or replace function public.reserve_variant_stock(p_variant_id uuid,p_quantity integer) returns boolean language plpgsql security definer set search_path=public as $$ declare changed integer; begin if coalesce(auth.role(),'')<>'service_role' then raise exception 'server authorization required'; end if; if p_quantity<1 then return false; end if; update public.product_variants set stock=case when stock is null then null else stock-p_quantity end where id=p_variant_id and is_active and (stock is null or stock>=p_quantity); get diagnostics changed=row_count; return changed=1; end $$;
+create or replace function public.release_variant_stock(p_variant_id uuid,p_quantity integer) returns void language plpgsql security definer set search_path=public as $$ begin if coalesce(auth.role(),'')<>'service_role' then raise exception 'server authorization required'; end if; update public.product_variants set stock=case when stock is null then null else stock+p_quantity end where id=p_variant_id; end $$;
+revoke all on function public.reserve_variant_stock(uuid,integer) from public,anon,authenticated;
+grant execute on function public.reserve_variant_stock(uuid,integer) to service_role;
+revoke all on function public.release_variant_stock(uuid,integer) from public,anon,authenticated;
+grant execute on function public.release_variant_stock(uuid,integer) to service_role;
+insert into storage.buckets(id,name,public) values('product-images','product-images',true) on conflict(id) do update set public=true;
+drop policy if exists "public can view product images" on storage.objects;
+drop policy if exists "admins upload product images" on storage.objects;
+drop policy if exists "admins update product images" on storage.objects;
+drop policy if exists "admins delete product images" on storage.objects;
+create policy "public can view product images" on storage.objects for select using(bucket_id='product-images');
+create policy "admins upload product images" on storage.objects for insert with check(bucket_id='product-images' and public.is_admin());
+create policy "admins update product images" on storage.objects for update using(bucket_id='product-images' and public.is_admin()) with check(bucket_id='product-images' and public.is_admin());
+create policy "admins delete product images" on storage.objects for delete using(bucket_id='product-images' and public.is_admin());
